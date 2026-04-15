@@ -246,6 +246,10 @@ Query *cypher_parse_sub_analyze_union(cypher_clause *clause,
 static void get_res_cols(ParseState *pstate, ParseNamespaceItem *l_pnsi,
                          ParseNamespaceItem *r_pnsi, List **res_colnames,
                          List **res_colvars);
+static void get_res_cols_for_merge(ParseState *pstate,
+                                   ParseNamespaceItem *l_pnsi,
+                                   ParseNamespaceItem *r_pnsi,
+                                   List **res_colnames, List **res_colvars);
 /* unwind */
 static Query *transform_cypher_unwind(cypher_parsestate *cpstate,
                                       cypher_clause *clause);
@@ -2772,6 +2776,83 @@ static void get_res_cols(ParseState *pstate, ParseNamespaceItem *l_pnsi,
             colnames = lappend(colnames, lfirst(r_lname));
             colvars = lappend(colvars, v);
         }
+    }
+
+    *res_colnames = list_concat(*res_colnames, colnames);
+    *res_colvars = list_concat(*res_colvars, colvars);
+}
+
+/*
+ * MERGE-specific variant of get_res_cols.
+ *
+ * Unlike get_res_cols, which drops right-side columns whose names already
+ * appear on the left, this version keeps *both* sides: duplicates from the
+ * right RTE are appended under an internal alias prefixed with
+ * AGE_DEFAULT_VARNAME_PREFIX "merge_rhs_".
+ *
+ * This matters for the MERGE lateral LEFT JOIN. When the MATCH-converted
+ * right side of the join fails to find a path, its columns emit NULL, and
+ * check_path() in cypher_merge.c reads those NULLs to decide the path must
+ * be created. Without a Var reference from the parent query,
+ * remove_unused_subquery_outputs() replaces those right-side columns with
+ * NULL *at plan time*, breaking NULL detection at run time. Keeping the
+ * right-side column under an internal alias gives it a real Var chain in
+ * the outer query's target list, so the planner leaves it alone - without
+ * the optimizer-hostile agtype_volatile_wrapper() that was previously used
+ * to force the same outcome.
+ */
+static void get_res_cols_for_merge(ParseState *pstate,
+                                   ParseNamespaceItem *l_pnsi,
+                                   ParseNamespaceItem *r_pnsi,
+                                   List **res_colnames, List **res_colvars)
+{
+    List *l_colnames, *l_colvars;
+    List *r_colnames, *r_colvars;
+    ListCell *r_lname, *r_lvar;
+    List *colnames = NIL;
+    List *colvars = NIL;
+
+    expandRTE(l_pnsi->p_rte, l_pnsi->p_rtindex, 0, VAR_RETURNING_DEFAULT, -1, false,
+              &l_colnames, &l_colvars);
+    expandRTE(r_pnsi->p_rte, r_pnsi->p_rtindex, 0, VAR_RETURNING_DEFAULT, -1, false,
+              &r_colnames, &r_colvars);
+
+    /* add all left-side columns unchanged */
+    *res_colnames = list_concat(*res_colnames, l_colnames);
+    *res_colvars = list_concat(*res_colvars, l_colvars);
+
+    /* append every right-side column; rename duplicates to an internal alias */
+    forboth(r_lname, r_colnames, r_lvar, r_colvars)
+    {
+        char *r_colname = strVal(lfirst(r_lname));
+        ListCell *lname;
+        bool is_duplicate = false;
+        Var *v;
+
+        foreach (lname, *res_colnames)
+        {
+            if (strcmp(r_colname, strVal(lfirst(lname))) == 0)
+            {
+                is_duplicate = true;
+                break;
+            }
+        }
+
+        /* right-side Var is on the nullable side of a LEFT JOIN */
+        v = lfirst(r_lvar);
+        markNullableIfNeeded(pstate, v);
+
+        if (is_duplicate)
+        {
+            char *rhs_name = psprintf(AGE_DEFAULT_VARNAME_PREFIX "merge_rhs_%s",
+                                      r_colname);
+            colnames = lappend(colnames, makeString(rhs_name));
+        }
+        else
+        {
+            colnames = lappend(colnames, lfirst(r_lname));
+        }
+        colvars = lappend(colvars, v);
     }
 
     *res_colnames = list_concat(*res_colnames, colnames);
@@ -7003,7 +7084,6 @@ transform_merge_make_lateral_join(cypher_parsestate *cpstate, Query *query,
     ParseExprKind tmp;
     cypher_merge *self = (cypher_merge *)clause->self;
     cypher_path *path;
-    ListCell *lc;
 
     Assert(is_ag_node(self->path, cypher_path));
 
@@ -7056,10 +7136,12 @@ transform_merge_make_lateral_join(cypher_parsestate *cpstate, Query *query,
     pstate->p_namespace = NIL;
 
     /*
-     * Resolve the column names and variables between the two subqueries,
-     * in most cases, we can expect there to be overlap
+     * Resolve the column names and variables between the two subqueries.
+     * For MERGE, duplicates from the right RTE are preserved under an
+     * internal alias; see get_res_cols_for_merge for the rationale.
      */
-    get_res_cols(pstate, l_nsitem, r_nsitem, &res_colnames, &res_colvars);
+    get_res_cols_for_merge(pstate, l_nsitem, r_nsitem, &res_colnames,
+                           &res_colvars);
 
     /* make the RTE for the join */
     jnsitem = addRangeTableEntryForJoin(pstate, res_colnames, NULL, j->jointype,
@@ -7091,32 +7173,15 @@ transform_merge_make_lateral_join(cypher_parsestate *cpstate, Query *query,
 
     /*
      * Create the targetList from the joined subqueries, add everything.
+     *
+     * No volatile wrapper is needed on user-defined target entries:
+     * get_res_cols_for_merge keeps the right-side columns of duplicates under
+     * an internal alias, so every entry the MERGE executor needs has a real
+     * Var chain from this target list into the join RTE and is safe from
+     * remove_unused_subquery_outputs.
      */
     query->targetList = list_concat(query->targetList,
                                     make_target_list_from_join(pstate, jnsitem->p_rte));
-
-    /*
-     * Iterate through the targetList and wrap all user defined variables with a
-     * volatile wrapper. This is necessary for allowing variables from previous
-     * clauses to not be removed by the function remove_unused_subquery_outputs.
-     * That function may replace variables, in place, with a NULL Const. We need
-     * to fix them so that it doesn't. NOTE: Our hidden, internal vars, are not
-     * wrapped.
-     */
-    foreach(lc, query->targetList)
-    {
-        TargetEntry *qte = (TargetEntry *)lfirst(lc);
-
-        if (IsA(qte->expr, Var))
-        {
-            if (qte->resname != NULL &&
-                pg_strncasecmp(qte->resname, AGE_DEFAULT_VARNAME_PREFIX,
-                               strlen(AGE_DEFAULT_VARNAME_PREFIX)))
-            {
-                qte->expr = add_volatile_wrapper(qte->expr);
-            }
-        }
-    }
 
     /*
      * For the metadata need to create paths, find the tuple position that
@@ -7130,8 +7195,22 @@ transform_merge_make_lateral_join(cypher_parsestate *cpstate, Query *query,
 
 /*
  * Iterate through the path and find the TargetEntry in the target_list
- * that each cypher_target_node is referencing. Add the volatile wrapper
- * function to keep the optimizer from removing the TargetEntry.
+ * that each cypher_target_node is referencing, recording its resno as the
+ * tuple_position check_path() will read at execution time.
+ *
+ * For variables that also exist in a previous clause
+ * (CYPHER_TARGET_NODE_MERGE_EXISTS), the column we need is the right-side
+ * one emitted by the MATCH-converted MERGE subquery - that column is NULL
+ * exactly when the LEFT JOIN found no matching path. get_res_cols_for_merge
+ * preserves that column under an internal alias
+ * (AGE_DEFAULT_VARNAME_PREFIX "merge_rhs_<name>"), so we look it up by that
+ * alias. For new MERGE-only entities (and the path variable), the column
+ * only exists on the right side and is found by its normal name.
+ *
+ * No agtype_volatile_wrapper is applied: proper Var linkage through the
+ * join RTE keeps remove_unused_subquery_outputs from eliminating these
+ * columns, without the optimizer-blocking volatile function call that used
+ * to be needed here.
  */
 static void
 transform_cypher_merge_mark_tuple_position(cypher_parsestate *cpstate,
@@ -7144,13 +7223,6 @@ transform_cypher_merge_mark_tuple_position(cypher_parsestate *cpstate,
     {
         TargetEntry *te = findTarget(target_list, path->var_name);
 
-        /*
-         * Add the volatile wrapper function around the expression, this
-         * ensures the optimizer will not remove the expression, if nothing
-         * other than a private data structure needs it.
-         */
-        te->expr = add_volatile_wrapper(te->expr);
-
         /* Mark the tuple position the target_node is for. */
         path->path_attr_num = te->resno;
     }
@@ -7158,76 +7230,27 @@ transform_cypher_merge_mark_tuple_position(cypher_parsestate *cpstate,
     foreach (lc, path->target_nodes)
     {
         cypher_target_node *node = lfirst(lc);
+        TargetEntry *te = NULL;
 
-        TargetEntry *te = findTarget(target_list, node->variable_name);
+        if (node->flags & CYPHER_TARGET_NODE_MERGE_EXISTS)
+        {
+            char *rhs_name = psprintf(AGE_DEFAULT_VARNAME_PREFIX "merge_rhs_%s",
+                                      node->variable_name);
+            te = findTarget(target_list, rhs_name);
+        }
 
         /*
-         * Add the volatile wrapper function around the expression, this
-         * ensures the optimizer will not remove the expression, if nothing
-         * other than a private data structure needs it.
+         * Fall back to the plain name. This is the normal case for new
+         * MERGE-only entities; it is also a safety net if an existing
+         * variable happened not to collide with a left-side name.
          */
-        te->expr = add_volatile_wrapper(te->expr);
+        if (te == NULL)
+        {
+            te = findTarget(target_list, node->variable_name);
+        }
 
         /* Mark the tuple position the target_node is for. */
         node->tuple_position = te->resno;
-    }
-
-    /* Iterate through the entities wrapping Var nodes with the volatile
-     * wrapper, if not already done.
-     *
-     * NOTE: add_volatile_wrapper function will not wrap itself so the following
-     *       is safe to do.
-     *
-     * TODO: This ideally needs to be rewritten using a walker, to be more
-     *       selective. However, walkers are tricky and take time to set up. For
-     *       now, we brute force it. It is already restricted to explicitly
-     *       named variables.
-     *
-     * TODO: We need to understand why add_volatile_wrapper is needed. Meaning,
-     *       we need to understand why variables are removed by the function
-     *       remove_unused_subquery_outputs. It "appears" that some linkage may
-     *       not be set up properly, not allowing the PG logic to see that a
-     *       variable is used from a previous clause. Right now, the volatile
-     *       wrapper will suffice, but it is still a hack imho.
-     *
-     * TODO: There may be other locations where something similar may need to be
-     *       done. This needs to be researched.
-     */
-    foreach (lc, cpstate->entities)
-    {
-        transform_entity *te = lfirst(lc);
-        Node *node = (Node*) te->entity.node;
-        char *name = NULL;
-
-        if (is_ag_node(node, cypher_node))
-        {
-            name = te->entity.node->parsed_name;
-        }
-        else if (is_ag_node(node, cypher_relationship))
-        {
-            name = te->entity.rel->parsed_name;
-        }
-        else if (is_ag_node(node, cypher_path))
-        {
-            name = te->entity.path->parsed_var_name;
-        }
-        else
-        {
-            ereport(ERROR,
-                    (errcode(ERRCODE_DATA_EXCEPTION),
-                     errmsg("unexpected transform_entity entity type")));
-        }
-
-        /* node needs to have a parsed_name, meaning a name from the query */
-        if (name != NULL)
-        {
-            TargetEntry *tle = findTarget(target_list, name);
-
-            if (tle != NULL && IsA(tle->expr, Var))
-            {
-                tle->expr = add_volatile_wrapper(tle->expr);
-            }
-        }
     }
 }
 
